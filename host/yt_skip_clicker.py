@@ -19,6 +19,9 @@ import random
 LOG_PATH = os.path.expanduser("~/.cache/yt_skip_clicker.log")
 LOG_MAX_BYTES = 1024 * 1024
 XDOTOOL = shutil.which("xdotool")
+# これらのアプリにフォーカスがあるときは、Firefox へフォーカスを奪わず何もしない
+# （リモートデスクトップ等でキー操作中に割り込まないため）。プロセス名の部分一致・小文字で指定。
+FOCUS_GUARD_PROCESSES = ("remmina",)
 
 
 def log(*args):
@@ -76,21 +79,41 @@ def xdo(*args):
     return r.stdout
 
 
+def window_pid(window_id):
+    """ウィンドウの所有プロセスの pid（取得できなければ None）"""
+    try:
+        return int(xdo("getwindowpid", str(window_id)).strip())
+    except (XdoError, ValueError):
+        return None
+
+
+def process_name(pid):
+    """/proc/<pid>/comm のプロセス名を小文字で返す（取得できなければ None）"""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
+            return f.read().strip().lower()
+    except OSError:
+        return None
+
+
 def is_firefox_window(window_id):
     """ウィンドウが Firefox のものか確認（別アプリにキーを送らないため）"""
-    try:
-        pid = int(xdo("getwindowpid", str(window_id)).strip())
-    except (XdoError, ValueError):
+    pid = window_pid(window_id)
+    if pid is None:
         return False
     # このホストは Firefox 本体プロセスの子として起動される
     if pid == os.getppid():
         return True
-    try:
-        with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
-            comm = f.read().strip().lower()
-        return "firefox" in comm
-    except OSError:
+    return "firefox" in (process_name(pid) or "")
+
+
+def is_guarded_window(window_id):
+    """フォーカスを奪ってはいけないアプリ（FOCUS_GUARD_PROCESSES）のウィンドウか"""
+    pid = window_pid(window_id)
+    if pid is None:
         return False
+    name = process_name(pid) or ""
+    return any(p in name for p in FOCUS_GUARD_PROCESSES)
 
 
 def active_window():
@@ -156,6 +179,10 @@ def press_enter(x, y):
     if target is None:
         return "skipped: firefox window not found"
     orig_active = active_window()
+    # Remmina 等で作業中ならフォーカスを奪わない（content.js が数秒ごとに再送してくるので、
+    # フォーカスが外れた後に改めて押される）
+    if orig_active is not None and orig_active != target and is_guarded_window(orig_active):
+        return "skipped: guarded app is active"
     switched = orig_active != target
     try:
         if switched and not activate_and_wait(target):
